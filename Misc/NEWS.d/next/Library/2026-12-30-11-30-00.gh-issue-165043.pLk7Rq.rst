@@ -1,0 +1,4 @@
+Fix a deadlock in :class:`subprocess.Popen` when a signal handler calls
+:meth:`~subprocess.Popen.poll`, :meth:`~subprocess.Popen.send_signal`,
+:meth:`~subprocess.Popen.terminate` or :meth:`~subprocess.Popen.kill` while
+the interrupted code is inside one of these methods.

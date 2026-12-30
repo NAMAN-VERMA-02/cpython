@@ -7,6 +7,7 @@ from test.support import os_helper
 from test.support import strace_helper
 from test.support import warnings_helper
 from test.support.script_helper import assert_python_ok
+import contextlib
 import subprocess
 import sys
 import signal
@@ -2226,6 +2227,65 @@ class POSIXProcessTestCase(BaseTestCase):
         finally:
             t.join()
         self.assertEqual(p.returncode, 0)
+
+    @contextlib.contextmanager
+    def _interrupt_waitpid(self, handler, *, after):
+        # Call handler() from a signal handler just before or just after the
+        # first os.waitpid() call, that is, while Popen holds its lock.
+        results = []
+        interrupted = False
+        real_waitpid = os.waitpid
+
+        def on_signal(signum, frame):
+            results.append(handler())
+
+        def waitpid(pid, options):
+            nonlocal interrupted
+            if interrupted:
+                return real_waitpid(pid, options)
+            interrupted = True
+            if not after:
+                signal.raise_signal(signal.SIGUSR1)
+            result = real_waitpid(pid, options)
+            if after:
+                signal.raise_signal(signal.SIGUSR1)
+            return result
+
+        old_handler = signal.signal(signal.SIGUSR1, on_signal)
+        try:
+            with (mock.patch.object(os, "waitpid", waitpid),
+                  mock.patch.object(subprocess._del_safe, "waitpid", waitpid)):
+                yield results
+        finally:
+            signal.signal(signal.SIGUSR1, old_handler)
+
+    def test_signal_handler_interrupts_poll(self):
+        # gh-165043: these methods must not wait for a lock that
+        # the interrupted code holds.
+        for name, args in (("poll", ()), ("send_signal", (0,)),
+                           ("terminate", ()), ("kill", ())):
+            for after in False, True:
+                with (self.subTest(method=name, after=after),
+                      subprocess.Popen([sys.executable, "-c",
+                                        "import os; os.read(0, 1)"],
+                                       stdin=subprocess.PIPE) as p):
+                    method = getattr(p, name)
+                    with self._interrupt_waitpid(lambda: method(*args),
+                                                 after=after) as results:
+                        p.poll()
+                    self.assertEqual(results, [None])
+
+    def test_signal_handler_reaps_child(self):
+        # gh-165043: the exit code found by wait() in a signal handler must
+        # not be replaced when the interrupted code cannot find the child.
+        for name in "poll", "wait":
+            with (self.subTest(method=name),
+                  subprocess.Popen([sys.executable, "-c",
+                                    "import sys; sys.exit(3)"]) as p):
+                with self._interrupt_waitpid(p.wait, after=False) as results:
+                    self.assertEqual(getattr(p, name)(), 3)
+                self.assertEqual(results, [3])
+                self.assertEqual(p.returncode, 3)
 
     def _get_chdir_exception(self):
         try:

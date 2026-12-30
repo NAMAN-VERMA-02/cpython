@@ -1041,7 +1041,9 @@ class Popen:
         # called from multiple threads at once.  After acquiring the lock,
         # code must re-check self.returncode to see if another thread just
         # finished a waitpid() call.
-        self._waitpid_lock = threading.Lock()
+        # It is reentrant because a signal handler can call these methods
+        # while the interrupted code holds the lock (gh-165043).
+        self._waitpid_lock = threading.RLock()
 
         self._input = None
         self._communication_started = False
@@ -2269,6 +2271,11 @@ class Popen:
 
             """
             if self.returncode is None:
+                if self._waitpid_lock._is_owned():
+                    # We are in a signal handler that interrupted this thread
+                    # in the middle of waitpid().  Waiting for the lock would
+                    # never end.  We know nothing yet.
+                    return None
                 # If waitid(WNOWAIT) is available, wait() never holds the
                 # lock while blocking, so poll() can safely wait for it
                 # (gh-127050).  __del__ (_deadstate is not None) never blocks.
@@ -2286,7 +2293,8 @@ class Popen:
                 except OSError as e:
                     if _deadstate is not None:
                         self.returncode = _deadstate
-                    elif e.errno == _del_safe.ECHILD:
+                    elif (e.errno == _del_safe.ECHILD
+                          and self.returncode is None):
                         # This happens if SIGCLD is set to be ignored or
                         # waiting for child processes has otherwise been
                         # disabled for our process.  This child is dead, we
@@ -2306,6 +2314,9 @@ class Popen:
                 # This happens if SIGCLD is set to be ignored or waiting
                 # for child processes has otherwise been disabled for our
                 # process.  This child is dead, we can't get the status.
+                if self.returncode is not None:
+                    # A signal handler reaped the child after we checked.
+                    return (0, 0)
                 pid = self.pid
                 sts = 0
             return (pid, sts)
