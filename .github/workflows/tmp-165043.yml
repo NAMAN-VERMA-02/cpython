@@ -1,0 +1,36 @@
+name: tmp-165043
+on: {push: {branches: [tmp-ci-165043]}}
+permissions: {contents: read}
+jobs:
+  t:
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-latest, macos-latest], part: [old, new, suite, leak]}}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 3, persist-credentials: false}
+      - run: ./configure --with-pydebug -q && make -s -j6 >/dev/null
+      - run: PY=./python; [ -x ./python.exe ] && PY=./python.exe; echo "PY=$PWD/${PY#./}" >> $GITHUB_ENV
+      - name: old code (failures expected)
+        if: matrix.part == 'old'
+        run: |
+          git show HEAD~2:Lib/subprocess.py > Lib/subprocess.py
+          cp Lib/test/_limit165043.py /tmp/limit.py
+          T="$PY -m unittest -v test.test_subprocess.POSIXProcessTestCase"
+          python3 /tmp/limit.py 25 5 $PY Lib/test/_repro165043.py > a 2>&1 &
+          python3 /tmp/limit.py 25 1 $T.test_signal_handler_interrupts_poll > b 2>&1 &
+          python3 /tmp/limit.py 25 1 $T.test_signal_handler_reaps_child > c 2>&1 &
+          wait; for f in a b c; do echo "== $f"; tail -n 80 $f; done
+      - name: new code
+        if: matrix.part == 'new'
+        run: |
+          cp Lib/test/_limit165043.py /tmp/limit.py
+          python3 /tmp/limit.py 40 10 $PY Lib/test/_repro165043.py
+          set -o pipefail
+          $PY -m test -v test_subprocess -m '*signal_handler*' -m '*concurrent_wait*' | tail -40
+      - name: suites
+        if: matrix.part == 'suite'
+        run: $PY -m test -j4 test_subprocess test_asyncio test_popen test_signal test_threadsignals
+      - name: leaks
+        if: matrix.part == 'leak'
+        run: $PY -m test -R 3:3 test_subprocess -m '*signal_handler*'
